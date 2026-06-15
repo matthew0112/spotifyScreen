@@ -7,8 +7,6 @@
 #include "lvgl.h"
 #include "arduino_secrets.h"
 
-#include "mbed_stats.h"
-
 Arduino_H7_Video Display(800, 480, GigaDisplayShield);
 Arduino_GigaDisplayTouch TouchDetector;
 
@@ -21,6 +19,22 @@ HttpClient client = HttpClient(wifiClient, serverAddress, 443);
 
 const unsigned long tokenRefreshInterval = 3000000; 
 unsigned long lastTokenRefresh = 0;
+
+unsigned long lastUpdate = 0;
+
+lv_obj_t *titleLabel;
+lv_obj_t *artistLabel;
+lv_obj_t *playBtn;
+lv_obj_t *playLabel;
+lv_obj_t *seekSlider;
+lv_obj_t *shuffleBtn;
+lv_obj_t *repeatBtn;
+
+bool playing = false;
+bool userSeeking = false;
+int currentDurationMs = 0;
+bool shuffleEnabled = false;
+String repeatState = "off";
 
 void setup() {
     Serial.begin(9600);
@@ -52,12 +66,6 @@ void setup() {
     createMediaScreen();
 }
 
-unsigned long lastUpdate = 0;
-static uint32_t lastHeapPrint = 0;
-
-
-
-
 void loop() {
     lv_timer_handler();
 
@@ -78,39 +86,14 @@ void loop() {
         lastTokenRefresh = millis(); // Reset the timer anchor
     }
 
-    
-    if (millis() - lastHeapPrint > 5000) {
-        mbed_stats_heap_t heap_stats;
-        mbed_stats_heap_get(&heap_stats);
-
-        Serial.print("Heap Current: ");
-        Serial.println(heap_stats.current_size);
-
-        Serial.print("Heap Max: ");
-        Serial.println(heap_stats.max_size);
-
-        lastHeapPrint = millis();
-    }
-
     delay(5);
 }
-lv_obj_t *titleLabel;
-lv_obj_t *artistLabel;
-lv_obj_t *playBtn;
-lv_obj_t *playLabel;
-lv_obj_t *seekSlider;
 
-bool userSeeking = false;
-bool playing = false;
-int currentDurationMs = 0;
-
+//Events
 static void play_event(lv_event_t *e) {
   playing = !playing;
 
-  lv_label_set_text(
-      playLabel,
-      playing ? LV_SYMBOL_PAUSE
-              : LV_SYMBOL_PLAY);
+  lv_label_set_text(playLabel, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
 
   if (playing) {
     spotifyPlay();
@@ -130,9 +113,21 @@ static void seek_event(lv_event_t *e) {
         spotifySeek(percent);
     }
 }
+static void shuffle_event(lv_event_t *e) {
+    shuffleEnabled = !shuffleEnabled;
+    spotifyShuffle(shuffleEnabled);
+}
+static void repeat_event(lv_event_t *e){
+    if(repeatState == "off") repeatState = "context";
+    else if(repeatState == "context") repeatState = "track";
+    else repeatState = "off";
+
+    spotifyRepeat(repeatState);
+}
 
 void createMediaScreen() {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
+    lv_obj_set_scroll_dir(lv_scr_act(), LV_DIR_VER);
 
     // Song Title
     titleLabel = lv_label_create(lv_scr_act());
@@ -161,9 +156,22 @@ void createMediaScreen() {
 
     lv_obj_add_event_cb(seekSlider, seek_event, LV_EVENT_ALL, NULL);
 
+    // Shuffle Button
+    shuffleBtn = lv_btn_create(lv_scr_act());
+    lv_obj_set_size(shuffleBtn, 40, 40);
+    lv_obj_set_style_radius(shuffleBtn, 2.5, LV_PART_MAIN);
+
+    lv_obj_add_event_cb(shuffleBtn, shuffle_event, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *shuffleLabel = lv_label_create(shuffleBtn);
+    lv_label_set_text(shuffleLabel, LV_SYMBOL_SHUFFLE);
+    lv_obj_center(shuffleLabel);
+    
+
     //Previous Button
     lv_obj_t *prevBtn = lv_btn_create(lv_scr_act());
     lv_obj_set_size(prevBtn, 60, 60);
+    lv_obj_set_style_radius(prevBtn, 3.75, LV_PART_MAIN);
 
     lv_obj_t *prevLabel = lv_label_create(prevBtn);
     lv_label_set_text(prevLabel, LV_SYMBOL_PREV);
@@ -174,7 +182,7 @@ void createMediaScreen() {
     // Play Button
     playBtn = lv_btn_create(lv_scr_act());
     lv_obj_set_size(playBtn, 80, 80);
-
+    lv_obj_set_style_radius(playBtn, 5, LV_PART_MAIN);
     lv_obj_add_event_cb(playBtn, play_event, LV_EVENT_CLICKED, NULL);
 
     playLabel = lv_label_create(playBtn);
@@ -184,25 +192,48 @@ void createMediaScreen() {
     //Skip Button
     lv_obj_t *nextBtn = lv_btn_create(lv_scr_act());
     lv_obj_set_size(nextBtn, 60, 60);
-
+    lv_obj_set_style_radius(nextBtn, 3.75, LV_PART_MAIN);
     lv_obj_t *nextLabel = lv_label_create(nextBtn);
     lv_label_set_text(nextLabel, LV_SYMBOL_NEXT);
     lv_obj_center(nextLabel);
-
     lv_obj_add_event_cb(nextBtn, next_event, LV_EVENT_CLICKED, NULL);
 
+    //Repeat Button
+    repeatBtn = lv_btn_create(lv_scr_act());
+    lv_obj_set_size(repeatBtn, 40, 40);
+    lv_obj_set_style_radius(repeatBtn, 2.5, LV_PART_MAIN);
+    lv_obj_t *repeatLabel = lv_label_create(repeatBtn);
+    lv_label_set_text(repeatLabel, LV_SYMBOL_LOOP);
+    lv_obj_center(repeatLabel);
+    lv_obj_add_event_cb(repeatBtn, repeat_event, LV_EVENT_CLICKED, NULL);
 
     lv_obj_align_to(playBtn, seekSlider, LV_ALIGN_OUT_BOTTOM_MID, 0, 30);
-    lv_obj_align_to(prevBtn, playBtn,LV_ALIGN_OUT_LEFT_MID, -30, 0);
+    lv_obj_align_to(prevBtn, playBtn, LV_ALIGN_OUT_LEFT_MID, -30, 0);
     lv_obj_align_to(nextBtn, playBtn, LV_ALIGN_OUT_RIGHT_MID, 30, 0);
+    lv_obj_align_to(shuffleBtn, prevBtn, LV_ALIGN_OUT_LEFT_MID, -30, 0);
+    lv_obj_align_to(repeatBtn, nextBtn, LV_ALIGN_OUT_RIGHT_MID, 30, 0);
 }
 
-void updateTrack(String title, String artist, int progress) {
+void updateTrack(String title, String artist, int progress, bool shuffleEnabled, String repeatState) {
     lv_label_set_text(titleLabel, title.c_str());
     lv_label_set_text(artistLabel, artist.c_str());
     if (!userSeeking) {
         lv_slider_set_value(seekSlider, progress, LV_ANIM_OFF);
     }
+    if (shuffleEnabled) {
+        lv_obj_set_style_bg_color(shuffleBtn, lv_color_hex(0x1DB954), LV_PART_MAIN | LV_STATE_DEFAULT);
+    } else {
+        lv_obj_set_style_bg_color(shuffleBtn, lv_color_make(50, 50, 50), LV_PART_MAIN | LV_STATE_DEFAULT);
+    }
+    if (repeatState == "context") {
+        lv_obj_set_style_bg_color(repeatBtn, lv_color_hex(0x1DB954), LV_PART_MAIN | LV_STATE_DEFAULT);
+    } else if (repeatState == "track") {
+        lv_obj_set_style_bg_color(repeatBtn, lv_color_hex(0xb91d1d), LV_PART_MAIN | LV_STATE_DEFAULT);
+    } else {
+        lv_obj_set_style_bg_color(repeatBtn, lv_color_make(50, 50, 50), LV_PART_MAIN | LV_STATE_DEFAULT);
+    }
+    lv_obj_set_style_bg_opa(shuffleBtn, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_opa(repeatBtn, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
 }
 
 //Spotify Controls
@@ -267,14 +298,13 @@ bool updateToken() {
     }
 }
 
-
 DynamicJsonDocument spotifyDoc(16384);
 
 void getCurrentSong() {
     spotifyDoc.clear();
 
     client.beginRequest();
-    client.get("/v1/me/player/currently-playing");
+    client.get("/v1/me/player");
 
     client.sendHeader("Authorization", accessToken);
     client.sendHeader("Content-Length", 0);
@@ -286,14 +316,9 @@ void getCurrentSong() {
 
     wifiClient.stop();
 
-    Serial.print("Status: ");
-    Serial.println(statusCode);
-
     if (statusCode == 200) {
         
         DeserializationError error = deserializeJson(spotifyDoc, response);
-
-        Serial.println(response.length());
 
         if (!error) {
             if (spotifyDoc["item"].isNull()) {
@@ -318,7 +343,11 @@ void getCurrentSong() {
             int percent = (progressMs * 100) / durationMs;
             currentDurationMs = durationMs;
 
-            updateTrack(songName, artistName, percent);
+            shuffleEnabled = spotifyDoc["shuffle_state"];
+
+            repeatState = spotifyDoc["repeat_state"].as<String>();
+
+            updateTrack(songName, artistName, percent, shuffleEnabled, repeatState);
         } else {
             Serial.print("ArduinoJson Parsing failed: ");
             Serial.println(error.f_str());
@@ -443,6 +472,30 @@ void spotifySeek(int percent) {
 
     client.sendHeader("Content-Length", 0);
 
+    client.endRequest();
+
+    Serial.println(client.responseStatusCode());
+}
+void spotifyShuffle(bool state) {
+    String path = "/v1/me/player/shuffle?state=" + String(state ? "true" : "false");
+
+    client.beginRequest();
+    client.put(path);
+    client.sendHeader("Authorization", accessToken);
+    client.sendHeader("Content-Length", 0);
+
+    client.endRequest();
+
+    Serial.println(client.responseStatusCode());
+}
+void spotifyRepeat(String state) {
+    String path = "/v1/me/player/repeat?state=" + state;
+
+    client.beginRequest();
+    client.put(path);
+
+    client.sendHeader("Authorization", accessToken);
+    client.sendHeader("Content-Length", 0);
     client.endRequest();
 
     Serial.println(client.responseStatusCode());
