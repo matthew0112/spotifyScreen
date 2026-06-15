@@ -29,38 +29,33 @@ lv_obj_t *playLabel;
 lv_obj_t *seekSlider;
 lv_obj_t *shuffleBtn;
 lv_obj_t *repeatBtn;
+lv_obj_t *timeElsapedLabel;
+lv_obj_t *timeLeftLabel;
 
 bool playing = false;
 bool userSeeking = false;
-int currentDurationMs = 0;
 bool shuffleEnabled = false;
 String repeatState = "off";
+int currentProgressMs = 0;
+int currentDurationMs = 0;
+unsigned long lastSpotifyUpdate = 0;
 
 void setup() {
-    Serial.begin(9600);
     Display.begin();
     TouchDetector.begin();
 
    //WiFi
     if (WiFi.status() == WL_NO_MODULE) {
-        Serial.println("No Wifi Module");
         while (true);
     }
 
-    Serial.print("Connecting to WiFi");
     while (status != WL_CONNECTED) {
         WiFi.setHostname("spotify");
         status = WiFi.begin(SSID, PASS);
         delay(3000);
     }
-    Serial.println("\nConnected!");
-    Serial.print("IP Address: ");
-    Serial.println(WiFi.localIP());
 
-    // Force an initial token refresh right at startup
-    if (updateToken()) {
-        Serial.println("Initial token loaded successfully.");
-    }
+    updateToken();
     lastTokenRefresh = millis(); // Initialize the timer anchor
 
     createMediaScreen();
@@ -72,21 +67,38 @@ void loop() {
     if (millis() - lastUpdate > 1000) {
         getCurrentSong();
         lastUpdate = millis();
+    } else if (playing) {
+        int estimatedProgress = currentProgressMs + (millis() - lastSpotifyUpdate);
+        estimatedProgress = min(estimatedProgress, currentDurationMs);
+        lv_label_set_text(timeElsapedLabel, formatTime(estimatedProgress).c_str());
+        lv_label_set_text(timeLeftLabel, ("-" + formatTime(currentDurationMs - estimatedProgress)).c_str());
+        if (!userSeeking) {
+            if (currentDurationMs > 0) {
+                int percent = (estimatedProgress * 100) / currentDurationMs;
+                lv_slider_set_value(seekSlider, percent, LV_ANIM_OFF);
+            } 
+        }
     }
 
     if (millis() - lastTokenRefresh >= tokenRefreshInterval) {
-        Serial.println("50 minutes passed. Auto-refreshing Spotify token...");
-        
-        if (updateToken()) {
-            Serial.println("Auto-refresh success!");
-        } else {
-            Serial.println("Auto-refresh failed, will try again next loop.");
-        }
-        
+        updateToken();
         lastTokenRefresh = millis(); // Reset the timer anchor
     }
 
     delay(5);
+}
+
+String formatTime(int ms) {
+    int totalSeconds = ms / 1000;
+
+    int minutes = totalSeconds / 60;
+    int seconds = totalSeconds % 60;
+
+    char buffer[16];
+
+    sprintf(buffer, "%d:%02d", minutes, seconds);
+
+    return String(buffer);
 }
 
 //Events
@@ -117,6 +129,7 @@ static void shuffle_event(lv_event_t *e) {
     shuffleEnabled = !shuffleEnabled;
     spotifyShuffle(shuffleEnabled);
 }
+
 static void repeat_event(lv_event_t *e){
     if(repeatState == "off") repeatState = "context";
     else if(repeatState == "context") repeatState = "track";
@@ -131,6 +144,7 @@ void createMediaScreen() {
 
     // Song Title
     titleLabel = lv_label_create(lv_scr_act());
+
     lv_label_set_text(titleLabel, "Song Title");
     lv_label_set_long_mode(titleLabel, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_28, 0);
@@ -141,6 +155,7 @@ void createMediaScreen() {
 
     // Artist
     artistLabel = lv_label_create(lv_scr_act());
+
     lv_label_set_text(artistLabel, "Artist");
 
     lv_obj_align(artistLabel, LV_ALIGN_CENTER, 0, -40);
@@ -153,8 +168,18 @@ void createMediaScreen() {
 
     lv_obj_align(seekSlider, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_style_bg_color(seekSlider, lv_color_hex(0x1DB954), LV_PART_INDICATOR);
-
     lv_obj_add_event_cb(seekSlider, seek_event, LV_EVENT_ALL, NULL);
+
+    //Time Labels
+    timeElsapedLabel = lv_label_create(lv_scr_act());
+    lv_label_set_text(timeElsapedLabel, "0:00");
+    lv_obj_align_to(timeElsapedLabel, seekSlider, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 10);
+    lv_obj_set_style_text_color(timeElsapedLabel, lv_color_hex(0xB3B3B3), 0);
+
+    timeLeftLabel = lv_label_create(lv_scr_act());
+    lv_label_set_text(timeLeftLabel, "-0:00");
+    lv_obj_align_to(timeLeftLabel, seekSlider, LV_ALIGN_OUT_BOTTOM_RIGHT, 0, 10);
+    lv_obj_set_style_text_color(timeLeftLabel, lv_color_hex(0xB3B3B3), 0);
 
     // Shuffle Button
     shuffleBtn = lv_btn_create(lv_scr_act());
@@ -183,6 +208,7 @@ void createMediaScreen() {
     playBtn = lv_btn_create(lv_scr_act());
     lv_obj_set_size(playBtn, 80, 80);
     lv_obj_set_style_radius(playBtn, 5, LV_PART_MAIN);
+
     lv_obj_add_event_cb(playBtn, play_event, LV_EVENT_CLICKED, NULL);
 
     playLabel = lv_label_create(playBtn);
@@ -196,6 +222,7 @@ void createMediaScreen() {
     lv_obj_t *nextLabel = lv_label_create(nextBtn);
     lv_label_set_text(nextLabel, LV_SYMBOL_NEXT);
     lv_obj_center(nextLabel);
+
     lv_obj_add_event_cb(nextBtn, next_event, LV_EVENT_CLICKED, NULL);
 
     //Repeat Button
@@ -205,21 +232,19 @@ void createMediaScreen() {
     lv_obj_t *repeatLabel = lv_label_create(repeatBtn);
     lv_label_set_text(repeatLabel, LV_SYMBOL_LOOP);
     lv_obj_center(repeatLabel);
+
     lv_obj_add_event_cb(repeatBtn, repeat_event, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_align_to(playBtn, seekSlider, LV_ALIGN_OUT_BOTTOM_MID, 0, 30);
+    lv_obj_align_to(playBtn, seekSlider, LV_ALIGN_OUT_BOTTOM_MID, 0, 40);
     lv_obj_align_to(prevBtn, playBtn, LV_ALIGN_OUT_LEFT_MID, -30, 0);
     lv_obj_align_to(nextBtn, playBtn, LV_ALIGN_OUT_RIGHT_MID, 30, 0);
     lv_obj_align_to(shuffleBtn, prevBtn, LV_ALIGN_OUT_LEFT_MID, -30, 0);
     lv_obj_align_to(repeatBtn, nextBtn, LV_ALIGN_OUT_RIGHT_MID, 30, 0);
 }
 
-void updateTrack(String title, String artist, int progress, bool shuffleEnabled, String repeatState) {
+void updateTrack(String title, String artist, bool shuffleEnabled, String repeatState) {
     lv_label_set_text(titleLabel, title.c_str());
     lv_label_set_text(artistLabel, artist.c_str());
-    if (!userSeeking) {
-        lv_slider_set_value(seekSlider, progress, LV_ANIM_OFF);
-    }
     if (shuffleEnabled) {
         lv_obj_set_style_bg_color(shuffleBtn, lv_color_hex(0x1DB954), LV_PART_MAIN | LV_STATE_DEFAULT);
     } else {
@@ -238,11 +263,8 @@ void updateTrack(String title, String artist, int progress, bool shuffleEnabled,
 
 //Spotify Controls
 bool updateToken() {
-    Serial.println("Connecting to Spotify Auth API...");
-    
     // Use the main global client to route to the auth server route
     if (!client.connect("accounts.spotify.com", 443)) {
-        Serial.println("Connection failed!");
         return false;
     }
 
@@ -278,8 +300,6 @@ bool updateToken() {
     DeserializationError error = deserializeJson(doc, response);
 
     if (error) {
-        Serial.print("JSON parsing failed: ");
-        Serial.println(error.f_str());
         return false;
     }
 
@@ -290,10 +310,8 @@ bool updateToken() {
         // Update your global string with "Bearer " prefixed
         accessToken = "Bearer " + String(rawToken); 
         
-        Serial.println("Token refreshed successfully!");
         return true;
     } else {
-        Serial.println("Error: access_token not found in response.");
         return false;
     }
 }
@@ -321,51 +339,46 @@ void getCurrentSong() {
         DeserializationError error = deserializeJson(spotifyDoc, response);
 
         if (!error) {
-            if (spotifyDoc["item"].isNull()) {
-                Serial.println("No item playing");
-                return;
-            }
-            if (spotifyDoc["item"]["artists"][0]["name"].isNull()) {
-                Serial.println("No artist");
+            if (spotifyDoc["item"].isNull() || spotifyDoc["item"]["artists"][0]["name"].isNull()) {
                 return;
             }
             const char* songName = spotifyDoc["item"]["name"];
-            const char* artistName = spotifyDoc["item"]["artists"][0]["name"];
+            String artistName = "";
+
+            JsonArray artists = spotifyDoc["item"]["artists"].as<JsonArray>();
+
+            for (JsonObject artist : artists) {
+                if (artistName.length() > 0) artistName += ", ";
+                artistName += artist["name"].as<const char*>();
+            }
             bool isPlaying = spotifyDoc["is_playing"];
             lv_label_set_text(playLabel, isPlaying ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
             playing = isPlaying;
             int progressMs = spotifyDoc["progress_ms"];
             int durationMs = spotifyDoc["item"]["duration_ms"];
+
             if (durationMs <= 0) {
-                Serial.println("Invalid duration");
                 return;
             }
-            int percent = (progressMs * 100) / durationMs;
             currentDurationMs = durationMs;
 
             shuffleEnabled = spotifyDoc["shuffle_state"];
 
             repeatState = spotifyDoc["repeat_state"].as<String>();
 
-            updateTrack(songName, artistName, percent, shuffleEnabled, repeatState);
-        } else {
-            Serial.print("ArduinoJson Parsing failed: ");
-            Serial.println(error.f_str());
+            currentProgressMs = progressMs;
+            currentDurationMs = durationMs;
+            lastSpotifyUpdate = millis();
+
+            updateTrack(songName, artistName, shuffleEnabled, repeatState);
         }
         
-    } else if (statusCode == 204) {
-        Serial.println("No song is currently playing (Playback idle).");
     } else if (statusCode == 401) {
-        Serial.println("Token expired, refreshing...");
-
         if (updateToken()) {
-            Serial.println("Token refreshed");
             return;
         }
 
         return;
-    } else {
-        Serial.println("Failed to fetch the Current Song from Spotify.");
     }
     
 }
@@ -379,12 +392,8 @@ void spotifyPause() {
     client.endRequest();
 
     int statusCode = client.responseStatusCode();
-    Serial.println(statusCode);
     if (statusCode == 401) {
-        Serial.println("Token expired, refreshing...");
-
         if (updateToken()) {
-            Serial.println("Token refreshed");
             return;
         }
 
@@ -402,12 +411,8 @@ void spotifyPlay() {
     client.endRequest();
 
     int statusCode = client.responseStatusCode();
-    Serial.println(statusCode);
     if (statusCode == 401) {
-        Serial.println("Token expired, refreshing...");
-
         if (updateToken()) {
-            Serial.println("Token refreshed");
             return;
         }
 
@@ -425,12 +430,9 @@ void spotifyNext() {
     client.endRequest();
 
     int statusCode = client.responseStatusCode();
-    Serial.println(statusCode);
     if (statusCode == 401) {
-        Serial.println("Token expired, refreshing...");
 
         if (updateToken()) {
-            Serial.println("Token refreshed");
             return;
         }
 
@@ -448,18 +450,17 @@ void spotifyPrevious() {
     client.endRequest();
 
     int statusCode = client.responseStatusCode();
-    Serial.println(statusCode);
     if (statusCode == 401) {
-        Serial.println("Token expired, refreshing...");
 
         if (updateToken()) {
-            Serial.println("Token refreshed");
+            
             return;
         }
 
         return;
     }
 }
+
 void spotifySeek(int percent) {
     int position = (currentDurationMs * percent) / 100;
 
@@ -473,9 +474,8 @@ void spotifySeek(int percent) {
     client.sendHeader("Content-Length", 0);
 
     client.endRequest();
-
-    Serial.println(client.responseStatusCode());
 }
+
 void spotifyShuffle(bool state) {
     String path = "/v1/me/player/shuffle?state=" + String(state ? "true" : "false");
 
@@ -485,9 +485,8 @@ void spotifyShuffle(bool state) {
     client.sendHeader("Content-Length", 0);
 
     client.endRequest();
-
-    Serial.println(client.responseStatusCode());
 }
+
 void spotifyRepeat(String state) {
     String path = "/v1/me/player/repeat?state=" + state;
 
@@ -497,6 +496,4 @@ void spotifyRepeat(String state) {
     client.sendHeader("Authorization", accessToken);
     client.sendHeader("Content-Length", 0);
     client.endRequest();
-
-    Serial.println(client.responseStatusCode());
 }
